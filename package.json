@@ -1,0 +1,16 @@
+{
+  "name": "genius-trading-bot",
+  "version": "1.0.0",
+  "description": "Crypto trading bot",
+  "main": "bot.js",       // Must match your main script filename!
+  "scripts": {
+    "start": "node bot.js" // Command to launch your bot
+  },
+  "dependencies": {
+    "axios": "^1.6.2",    // Add other dependencies if needed
+    "crypto-js": "^4.1.1" // Example if using crypto-js
+  },
+  "engines": {
+    "node": "18.x"        // Specify Node.js version (optional)
+  }
+}
