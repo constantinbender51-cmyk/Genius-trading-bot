@@ -8,6 +8,12 @@ const BASE_URL = 'https://futures.kraken.com';
 const DEEPSEEK_API_KEY = 'sk-ae85860567f8462b95e774393dfb5dc3'; // Replace with actual key
 const DEEPSEEK_CHAT_API = 'https://api.deepseek.com/v1/chat/completions'; // Verify correct endpoint
 
+// Configurable loop settings
+const LOOP_DELAY_MS = 60000; // 1 minute between iterations (adjust as needed)
+const MAX_ITERATIONS = 100;   // Safety limit to prevent infinite loops (set to null for unlimited)
+
+const executionHistory = [];
+
 // Generate nonce
 let nonceCounter = 0;
 function createNonce() {
@@ -107,44 +113,6 @@ async function getFuturesFunds() {
     throw error;
   }
 }
-
-// Send data to DeepSeek for analysis
-async function sendToDeepSeek(btcData, positions, funds) {
-  try {
-    // Prepare the prompt with all the data
-    const prompt = {
-      role: "user",
-      content: `analyze this data, you are a trading bot, you are to generate profit, your actions may include send_order(buy/sell, amount in BTC) or wait(minutes), you may not deviate from this syntax, after execution you will be called again with an updated database.
-                
-                BTC Price Data (last 30 days): ${JSON.stringify(btcData)}
-                
-                Current Positions: ${JSON.stringify(positions.openPositions || [])}
-                
-                Account Balances: ${JSON.stringify(funds.accounts || {})}
-                `
-    };
-
-    // Send to DeepSeek Chat API
-    const response = await axios.post(DEEPSEEK_CHAT_API, {
-      model: "deepseek-chat",
-      messages: [prompt],
-      temperature: 0.3
-    }, {
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${DEEPSEEK_API_KEY}`
-      }
-    });
-
-    const analysis = response.data.choices[0]?.message?.content;
-    return analysis;
-  } catch (error) {
-    console.error('Error sending data to DeepSeek:', error.response?.data || error.message);
-    throw error;
-  }
-}
-
-// Function to place an order
 async function sendOrder(orderType, symbol, side, size, limitPrice = '', stopPrice = null, clientOrderId = null) {
   const endpoint = '/derivatives/api/v3/sendorder';
   const nonce = createNonce();
@@ -176,54 +144,125 @@ async function sendOrder(orderType, symbol, side, size, limitPrice = '', stopPri
   }
 }
 
-/**
- * Parses a trading bot response and executes any commands found
- * @param {string} response - The full response text from the trading bot
- */
-async function parseAndExecuteBotResponse(response) {
-    // Look for wait commands
-    const waitCommandMatch = response.match(/wait\((\d+)\)/i);
-    if (waitCommandMatch) {
-        const minutesToWait = parseInt(waitCommandMatch[1]);
-        console.log(`Executing wait command: Waiting for ${minutesToWait} minutes...`);
-        
-        // Convert minutes to milliseconds
-        const millisecondsToWait = minutesToWait * 60 * 1000;
-        
-        await new Promise(resolve => setTimeout(resolve, millisecondsToWait));
-        console.log(`Wait period of ${minutesToWait} minutes complete. Resuming operations...`);
-        return { command: 'wait', duration: minutesToWait };
-    }
+async function sendToDeepSeek(btcData, positions, funds, executionHistory = []) {
+  try {
+    // Format execution history for the prompt
+    const formattedHistory = executionHistory.map(entry => 
+      `[${entry.timestamp}] ${entry.message}`
+    ).join('\n');
+
+    // Prepare the prompt with all the data
+    const prompt = {
+      role: "user",
+      content: `Analyze this trading data and execution history. You are a trading bot whose sole purpose is to generate profit. 
+                Your available actions are:
+                - send_order(buy/sell, amount_in_BTC)
+                - wait(minutes)
+                You must use exactly this syntax. After execution you will be called again with updated data.
+
+                ======= EXECUTION HISTORY =======
+                ${formattedHistory}
+
+                ======= CURRENT MARKET DATA =======
+                BTC Price Data (last 30 days): ${JSON.stringify(btcData)}
+
+                ======= CURRENT POSITIONS =======
+                ${JSON.stringify(positions.openPositions || [])}
+
+                ======= ACCOUNT BALANCES =======
+                ${JSON.stringify(funds.accounts || {})}
+
+                Provide your trading recommendation based on this complete context.
+                Consider the execution history when making your decision to avoid repeating mistakes
+                or capitalize on successful patterns.`
+    };
+
+    // Send to DeepSeek Chat API
+    const response = await axios.post(DEEPSEEK_CHAT_API, {
+      model: "deepseek-chat",
+      messages: [prompt],
+      temperature: 0.3,
+      max_tokens: 1000
+    }, {
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${DEEPSEEK_API_KEY}`
+      }
+    });
+
+    const analysis = response.data.choices[0]?.message?.content;
     
-    // Look for send_order commands
-    const orderCommandMatch = response.match(/send_order\((buy|sell),\s*([\d.]+)\s*BTC\)/i);
-    if (orderCommandMatch) {
-        const side = orderCommandMatch[1].toLowerCase();
-        const size = parseFloat(orderCommandMatch[2]);
-        
-        console.log(`Executing order command: ${side} ${size} BTC`);
-        
-        try {
-            const result = await sendOrder(
-                'mkt',          // market order
-                'PF_XBTUSD',     // BTC perpetual
-                side,            // buy or sell
-                size,            // amount in BTC
-                ''               // empty for market order
-            );
-            return { command: 'send_order', side, size, result };
-        } catch (error) {
-            console.error('Failed to execute order:', error);
-            return { command: 'send_order', side, size, error: error.message };
+    // Add this analysis request to history
+    addToHistory(`Sent analysis request to DeepSeek. Response: ${analysis.substring(0, 100)}...`);
+    
+    return analysis;
+  } catch (error) {
+    const errorMsg = `Error sending data to DeepSeek: ${error.response?.data || error.message}`;
+    addToHistory(errorMsg);
+    console.error(errorMsg);
+    throw error;
+  }
+}
+// Send data to DeepSeek for analysis
+ async function parseAndExecuteBotResponse(response) {
+    const commands = [];
+    const commandRegex = /(wait\((\d+)\)|send_order\s*\(\s*(buy|sell)\s*,\s*([\d.]+)\s*\))/gi;
+    let match;
+    
+    // Process all commands in the order they appear
+    while ((match = commandRegex.exec(response)) !== null) {
+        if (match[0].startsWith('wait')) {
+            // Process wait command
+            const minutes = parseInt(match[2]);
+            console.log(`⏳ Waiting for ${minutes} minutes...`);
+            await new Promise(resolve => setTimeout(resolve, minutes * 60000));
+            console.log(`✅ Wait complete`);
+            commands.push({ type: 'wait', minutes });
+        } 
+        else if (match[0].startsWith('send_order')) {
+            // Process order command
+            const side = match[3].toLowerCase();
+            const size = parseFloat(match[4]);
+            
+            console.log(`📊 Executing ${side} order for ${size} BTC...`);
+            try {
+                const result = await sendOrder(
+                    'mkt',
+                    'PF_XBTUSD',
+                    side,
+                    size,
+                    ''
+                );
+                console.log(`✅ Order successful`);
+                commands.push({ type: 'order', side, size, result });
+            } catch (error) {
+                console.error(`❌ Order failed: ${error.message}`);
+                commands.push({ type: 'order', side, size, error: error.message });
+            }
         }
     }
     
-    // If no commands found
-    console.log("No executable commands found in response.");
-    return { command: null };
+    return commands.length > 0 ? commands : null;
+}
+// Add a delay function for the loop
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-// Main function
+
+// 
+// Initialize execution history
+
+
+function addToHistory(msg) {
+  const entry = {
+    timestamp: new Date().toISOString(),
+    message: msg
+  };
+  executionHistory.push(entry);
+  return entry;
+}
+
 async function main() {
   try {
     console.log('Fetching Kraken data and analyzing with DeepSeek...');
@@ -238,17 +277,44 @@ async function main() {
     // Send data to DeepSeek for analysis
     const analysis = await sendToDeepSeek(btcData, positions, funds);
     
-    console.log('\nDeepSeek Trading Recommendation:');
-    console.log(analysis);
+    const analysisMsg = '\nDeepSeek Trading Recommendation:\n' + analysis;
+    addToHistory(analysisMsg);
+    console.log(analysisMsg);
 
     // Execute the recommended actions
     const executionResults = await parseAndExecuteBotResponse(analysis);
-    console.log('\nExecution Results:', executionResults);
+    const resultsMsg = '\nExecution Results:' + JSON.stringify(executionResults, null, 2);
+    addToHistory(resultsMsg);
+    console.log(resultsMsg);
 
   } catch (error) {
-    console.error('Error in main execution:', error);
+    const errorMsg = 'Error in main execution: ' + error.message;
+    addToHistory(errorMsg);
+    console.error(errorMsg);
+  } finally {
+    // Always schedule the next iteration
+    return delay(LOOP_DELAY_MS);
   }
 }
 
-// Run the bot
-main();
+// Start the continuous loop
+(async function runLoop() {
+  let iteration = 0;
+  
+  while (MAX_ITERATIONS === null || iteration < MAX_ITERATIONS) {
+    iteration++;
+    console.log(`\nStarting iteration ${iteration}...`);
+    
+    await main();
+    
+    console.log(`Completed iteration ${iteration}`);
+  }
+  
+  const finalMsg = 'Loop completed - reached maximum iterations';
+  console.log(finalMsg);
+  
+  // Optionally: Do something with the executionHistory
+  // For example, save to file or send to monitoring system
+  console.log('\nFull Execution History:');
+  console.log(executionHistory);
+})();
